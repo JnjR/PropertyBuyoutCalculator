@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>K Buyout Calculator</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  input[type=number]::-webkit-outer-spin-button,
+  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  input[type=number] { -moz-appearance: textfield; }
+  * { box-sizing: border-box; }
+  @media (max-width: 900px) {
+    .grid-summary { grid-template-columns: 1fr 1fr !important; }
+    .grid-inputs { grid-template-columns: 1fr 1fr !important; }
+    .main-grid { grid-template-columns: 1fr !important; }
+  }
+  @media (max-width: 460px) {
+    .grid-summary { grid-template-columns: 1fr !important; }
+    .grid-inputs { grid-template-columns: 1fr !important; }
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const {
+  useState,
+  useMemo
+} = React;
+
+// ── Fixed values ────────────────────────────────────────────────
+const K_DOWN = 90000;
+const J_DOWN = 25000;
+const TOTAL_DOWN = K_DOWN + J_DOWN; // 115,000
+const K_SPLIT = 0.6;
+const J_SPLIT = 0.4;
+const K_LOAN = 33375;
+const J_LOAN = 161625;
+const TOTAL_LOANS = K_LOAN + J_LOAN; // 195,000
+
+// ── Base-case defaults ──────────────────────────────────────────
+const BASE = {
+  salePrice: 850000,
+  closingCosts: 2000,
+  commissionPct: 2,
+  mortgage: 355000
+};
+const SCENARIOS = [820000, 850000, 880000, 895000, 910000];
+
+// Defaults for J's new-mortgage carrying-cost section
+const MORT_BASE = {
+  rate: 5,
+  amortization: 25,
+  rentalIncome: 0,
+  maintenance: 0
+};
+
+// Canadian minimum down payment: 5% of first $500,000 + 10% of the balance
+function minDownPayment(salePrice) {
+  const p = salePrice || 0;
+  const firstTier = Math.min(p, 500000) * 0.05;
+  const secondTier = Math.max(p - 500000, 0) * 0.1;
+  return firstTier + secondTier;
+}
+
+// The minimum down payment expressed as a percentage of the price.
+function minDownPct(price) {
+  const p = price || 0;
+  if (p <= 0) return 5;
+  return minDownPayment(p) / p * 100;
+}
+
+// Standard amortizing monthly payment. Canadian mortgages compound semi-annually,
+// so we convert the annual rate to an effective monthly rate accordingly.
+function monthlyPayment(principal, annualRatePct, years) {
+  const P = principal || 0;
+  const n = (years || 0) * 12;
+  if (P <= 0 || n <= 0) return 0;
+  const annual = (annualRatePct || 0) / 100;
+  if (annual === 0) return P / n;
+  const semiAnnual = annual / 2;
+  const monthlyRate = Math.pow(1 + semiAnnual, 1 / 6) - 1; // semi-annual compounding
+  return P * monthlyRate / (1 - Math.pow(1 + monthlyRate, -n));
+}
+
+// CMHC mortgage default insurance premium rate, by loan-to-value ratio.
+// Required only when the down payment is under 20% (LTV over 80%).
+// Rates confirmed against CMHC / Ratehub schedule (2026).
+// A 30-year amortization adds a 0.20% surcharge.
+function cmhcPremiumRate(ltv, years) {
+  let base;
+  if (ltv <= 0.8) base = 0; // 20%+ down: no insurance required
+  else if (ltv <= 0.85) base = 0.028;else if (ltv <= 0.9) base = 0.031;else if (ltv <= 0.95) base = 0.04;else base = 0.04; // above 95% LTV isn't permitted, cap at 4%
+  if (base > 0 && years > 25) base += 0.002; // 30-year surcharge
+  return base;
+}
+
+// ── Formatting ──────────────────────────────────────────────────
+const cad = (n, forceCents = false) => {
+  const cents = forceCents || Math.round(n * 100) % 100 !== 0;
+  return new Intl.NumberFormat("en-CA", {
+    style: "currency",
+    currency: "CAD",
+    minimumFractionDigits: cents ? 2 : 0,
+    maximumFractionDigits: cents ? 2 : 0
+  }).format(n);
+};
+
+// ── Core calculation ────────────────────────────────────────────
+function compute({
+  salePrice,
+  closingCosts,
+  commissionPct,
+  mortgage
+}) {
+  const totalDebt = mortgage + TOTAL_LOANS;
+  const netEquity = salePrice - totalDebt;
+  const remainingEquity = netEquity - TOTAL_DOWN;
+  const kGross = K_DOWN + K_SPLIT * remainingEquity;
+  const jGross = J_DOWN + J_SPLIT * remainingEquity;
+  const kAfterLoan = kGross - K_LOAN;
+  const jAfterLoan = jGross - J_LOAN;
+  const jShortfall = jAfterLoan < 0 ? Math.abs(jAfterLoan) : 0;
+  const kSettlement = kAfterLoan + jShortfall;
+  const commissionDiscount = commissionPct / 100 * kSettlement;
+  const closingDiscount = 0.5 * closingCosts;
+  const finalKPayout = kSettlement - commissionDiscount - closingDiscount;
+  const surplus = salePrice - totalDebt - finalKPayout;
+  return {
+    totalDebt,
+    netEquity,
+    remainingEquity,
+    kGross,
+    jGross,
+    kAfterLoan,
+    jAfterLoan,
+    jShortfall,
+    kSettlement,
+    commissionDiscount,
+    closingDiscount,
+    finalKPayout,
+    surplus
+  };
+}
+
+// ── Styling tokens ──────────────────────────────────────────────
+const ink = "#1e2430";
+const slate = "#5b6473";
+const mute = "#9aa3b2";
+const line = "#e7e9ee";
+const paper = "#fbfbfc";
+const surface = "#ffffff";
+const positive = "#1a7f5a";
+const positiveBg = "#eaf6f0";
+const warn = "#b4443a";
+const warnBg = "#fbecea";
+const accent = "#3a4a63";
+
+// ── Input field ─────────────────────────────────────────────────
+function Field({
+  label,
+  prefix,
+  suffix,
+  value,
+  onChange,
+  baseLabel,
+  step
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      flexDirection: "column",
+      gap: 6
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    style: {
+      fontSize: 12,
+      letterSpacing: "0.04em",
+      textTransform: "uppercase",
+      color: slate,
+      fontWeight: 600
+    }
+  }, label), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      border: `1px solid ${line}`,
+      borderRadius: 10,
+      background: surface,
+      padding: "0 12px",
+      height: 48
+    }
+  }, prefix && /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: mute,
+      fontSize: 16,
+      marginRight: 4
+    }
+  }, prefix), /*#__PURE__*/React.createElement("input", {
+    type: "number",
+    value: value,
+    step: step || 1,
+    onChange: e => onChange(e.target.value === "" ? "" : Number(e.target.value)),
+    style: {
+      flex: 1,
+      border: "none",
+      outline: "none",
+      fontSize: 18,
+      fontWeight: 600,
+      color: ink,
+      background: "transparent",
+      width: "100%",
+      fontVariantNumeric: "tabular-nums"
+    }
+  }), suffix && /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: mute,
+      fontSize: 16,
+      marginLeft: 4
+    }
+  }, suffix)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: mute
+    }
+  }, baseLabel));
+}
+
+// ── Summary card ────────────────────────────────────────────────
+function Card({
+  label,
+  value,
+  tone = "neutral",
+  big = false
+}) {
+  const toneStyles = {
+    neutral: {
+      color: ink,
+      bg: surface,
+      border: line
+    },
+    positive: {
+      color: positive,
+      bg: positiveBg,
+      border: "#cfeadd"
+    },
+    warn: {
+      color: warn,
+      bg: warnBg,
+      border: "#f2d4cf"
+    },
+    hero: {
+      color: "#fff",
+      bg: accent,
+      border: accent
+    }
+  }[tone];
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: toneStyles.bg,
+      border: `1px solid ${toneStyles.border}`,
+      borderRadius: 14,
+      padding: "18px 20px",
+      boxShadow: "0 1px 2px rgba(30,36,48,0.04)",
+      display: "flex",
+      flexDirection: "column",
+      gap: 8
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11,
+      letterSpacing: "0.06em",
+      textTransform: "uppercase",
+      fontWeight: 600,
+      color: tone === "hero" ? "rgba(255,255,255,0.7)" : slate
+    }
+  }, label), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: big ? 34 : 26,
+      fontWeight: 700,
+      color: toneStyles.color,
+      fontVariantNumeric: "tabular-nums",
+      lineHeight: 1.05,
+      letterSpacing: "-0.02em"
+    }
+  }, value));
+}
+
+// ── Table row ───────────────────────────────────────────────────
+function Row({
+  label,
+  value,
+  tone,
+  indent,
+  strong,
+  section
+}) {
+  const color = tone === "warn" ? warn : tone === "positive" ? positive : strong ? ink : slate;
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "center",
+      gap: 12,
+      padding: "10px 16px",
+      borderTop: section ? `1px solid ${line}` : "none",
+      background: strong ? paper : "transparent"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 14,
+      color: strong ? ink : slate,
+      fontWeight: strong ? 600 : 400,
+      paddingLeft: indent ? 16 : 0
+    }
+  }, label), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 14,
+      fontWeight: strong ? 700 : 500,
+      color,
+      fontVariantNumeric: "tabular-nums",
+      whiteSpace: "nowrap"
+    }
+  }, value));
+}
+function SettlementCalculator() {
+  const [salePrice, setSalePrice] = useState(BASE.salePrice);
+  const [closingCosts, setClosingCosts] = useState(BASE.closingCosts);
+  const [commissionPct, setCommissionPct] = useState(BASE.commissionPct);
+  const [mortgage, setMortgage] = useState(BASE.mortgage);
+  const [jDownPct, setJDownPct] = useState(minDownPct(BASE.salePrice));
+  const [jDownEdited, setJDownEdited] = useState(false);
+
+  // J's new-property purchase price (what the mortgage is against).
+  // Defaults to the sale price until the user overrides it.
+  const [jPropertyPrice, setJPropertyPrice] = useState(BASE.salePrice);
+  const [jPropEdited, setJPropEdited] = useState(false);
+  const [rate, setRate] = useState(MORT_BASE.rate);
+  const [amortization, setAmortization] = useState(MORT_BASE.amortization);
+  const [rentalIncome, setRentalIncome] = useState(MORT_BASE.rentalIncome);
+  const [maintenance, setMaintenance] = useState(MORT_BASE.maintenance);
+
+  // J's new-property price (mortgage is calculated against this).
+  const effectiveJProp = jPropEdited ? jPropertyPrice : salePrice;
+  const handleJPropChange = v => {
+    setJPropEdited(true);
+    setJPropertyPrice(v);
+  };
+
+  // Deposit as a percentage of J's property price; defaults to the minimum %
+  // and stays synced to it until the user overrides the field.
+  const jMinPct = minDownPct(effectiveJProp);
+  const effectiveJDownPct = jDownEdited ? jDownPct : jMinPct;
+  const handleJDownPctChange = v => {
+    setJDownEdited(true);
+    setJDownPct(v);
+  };
+  const effectiveJDown = (effectiveJDownPct || 0) / 100 * (effectiveJProp || 0);
+  const jMinDown = minDownPayment(effectiveJProp);
+
+  // J's new mortgage: financed amount, monthly payment, and net carrying cost.
+  const jBaseMortgage = Math.max((effectiveJProp || 0) - (effectiveJDown || 0), 0);
+  const jLtv = (effectiveJProp || 0) > 0 ? jBaseMortgage / effectiveJProp : 0;
+  const jCmhcRate = cmhcPremiumRate(jLtv, amortization);
+  const jCmhcPremium = jBaseMortgage * jCmhcRate;
+  const jMortgageAmount = jBaseMortgage + jCmhcPremium; // premium rolled into the loan
+  const jMonthlyPayment = monthlyPayment(jMortgageAmount, rate, amortization);
+  const jNetCarrying = jMonthlyPayment - (rentalIncome || 0) + (maintenance || 0);
+  const inputs = {
+    salePrice: salePrice || 0,
+    closingCosts: closingCosts || 0,
+    commissionPct: commissionPct || 0,
+    mortgage: mortgage || 0
+  };
+  const r = useMemo(() => compute(inputs), [salePrice, closingCosts, commissionPct, mortgage]);
+  const jNegative = r.jAfterLoan < 0;
+  const surplusNeg = r.surplus < 0;
+  const resetBase = () => {
+    setSalePrice(BASE.salePrice);
+    setClosingCosts(BASE.closingCosts);
+    setCommissionPct(BASE.commissionPct);
+    setMortgage(BASE.mortgage);
+    setJDownPct(minDownPct(BASE.salePrice));
+    setJDownEdited(false);
+    setJPropertyPrice(BASE.salePrice);
+    setJPropEdited(false);
+    setRate(MORT_BASE.rate);
+    setAmortization(MORT_BASE.amortization);
+    setRentalIncome(MORT_BASE.rentalIncome);
+    setMaintenance(MORT_BASE.maintenance);
+  };
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      minHeight: "100vh",
+      background: "#f4f5f7",
+      fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+      color: ink,
+      padding: "32px 20px 60px"
+    }
+  }, /*#__PURE__*/React.createElement("style", null, `
+        input[type=number]::-webkit-outer-spin-button,
+        input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        input[type=number] { -moz-appearance: textfield; }
+        * { box-sizing: border-box; }
+        @media (max-width: 720px) {
+          .grid-summary { grid-template-columns: 1fr 1fr !important; }
+          .grid-inputs { grid-template-columns: 1fr 1fr !important; }
+          .main-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 460px) {
+          .grid-summary { grid-template-columns: 1fr !important; }
+          .grid-inputs { grid-template-columns: 1fr !important; }
+        }
+      `), /*#__PURE__*/React.createElement("div", {
+    style: {
+      maxWidth: 1080,
+      margin: "0 auto"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 28
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      letterSpacing: "0.12em",
+      textTransform: "uppercase",
+      color: mute,
+      fontWeight: 600,
+      marginBottom: 6
+    }
+  }, "Private Sibling Buyout · Settlement Estimate"), /*#__PURE__*/React.createElement("h1", {
+    style: {
+      fontSize: 30,
+      fontWeight: 700,
+      margin: 0,
+      letterSpacing: "-0.02em"
+    }
+  }, "K Buyout Calculator"), /*#__PURE__*/React.createElement("p", {
+    style: {
+      fontSize: 14,
+      color: slate,
+      margin: "8px 0 0",
+      maxWidth: 640
+    }
+  }, "Returns original deposits first, splits remaining equity 60 / 40, adjusts for unequal loan usage, then applies negotiated private-sale discounts.")), /*#__PURE__*/React.createElement("div", {
+    className: "grid-summary",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(4, 1fr)",
+      gap: 14,
+      marginBottom: 24
+    }
+  }, /*#__PURE__*/React.createElement(Card, {
+    label: "Final K Payout",
+    value: cad(r.finalKPayout),
+    tone: "hero",
+    big: true
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Surplus After Paying K",
+    value: cad(r.surplus),
+    tone: surplusNeg ? "warn" : "positive"
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Net Equity",
+    value: cad(r.netEquity)
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Total Debt To Repay",
+    value: cad(r.totalDebt)
+  })), jNegative && /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: warnBg,
+      border: `1px solid #f2d4cf`,
+      borderRadius: 12,
+      padding: "12px 16px",
+      marginBottom: 24,
+      fontSize: 13,
+      color: warn,
+      fontWeight: 500
+    }
+  }, "J’s balance after loan usage is negative (", cad(r.jAfterLoan), "). A shortfall of", " ", cad(r.jShortfall), " is added to K’s settlement."), /*#__PURE__*/React.createElement("div", {
+    className: "main-grid",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "360px 1fr",
+      gap: 24,
+      alignItems: "start"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: surface,
+      border: `1px solid ${line}`,
+      borderRadius: 16,
+      padding: 22,
+      boxShadow: "0 1px 3px rgba(30,36,48,0.05)"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: 18
+    }
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: {
+      fontSize: 16,
+      fontWeight: 700,
+      margin: 0
+    }
+  }, "Inputs"), /*#__PURE__*/React.createElement("button", {
+    onClick: resetBase,
+    style: {
+      fontSize: 12,
+      fontWeight: 600,
+      color: accent,
+      background: "transparent",
+      border: `1px solid ${line}`,
+      borderRadius: 8,
+      padding: "6px 10px",
+      cursor: "pointer"
+    }
+  }, "Reset to base case")), /*#__PURE__*/React.createElement("div", {
+    className: "grid-inputs",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "1fr",
+      gap: 18
+    }
+  }, /*#__PURE__*/React.createElement(Field, {
+    label: "Sale Price",
+    prefix: "$",
+    value: salePrice,
+    onChange: setSalePrice,
+    step: 1000,
+    baseLabel: `Base case: ${cad(BASE.salePrice)}`
+  }), /*#__PURE__*/React.createElement(Field, {
+    label: "Closing Costs Estimate",
+    prefix: "$",
+    value: closingCosts,
+    onChange: setClosingCosts,
+    step: 100,
+    baseLabel: `Base case: ${cad(BASE.closingCosts)}`
+  }), /*#__PURE__*/React.createElement(Field, {
+    label: "Commission Adjustment",
+    suffix: "%",
+    value: commissionPct,
+    onChange: setCommissionPct,
+    step: 0.1,
+    baseLabel: `Base case: ${BASE.commissionPct}% · applied to K’s gross settlement`
+  }), /*#__PURE__*/React.createElement(Field, {
+    label: "Existing Mortgage",
+    prefix: "$",
+    value: mortgage,
+    onChange: setMortgage,
+    step: 1000,
+    baseLabel: `Base case: ${cad(BASE.mortgage)}`
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 24
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      letterSpacing: "0.04em",
+      textTransform: "uppercase",
+      color: slate,
+      fontWeight: 600,
+      marginBottom: 10
+    }
+  }, "Sale Price Scenarios"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      flexWrap: "wrap",
+      gap: 8
+    }
+  }, SCENARIOS.map(s => {
+    const active = salePrice === s;
+    return /*#__PURE__*/React.createElement("button", {
+      key: s,
+      onClick: () => setSalePrice(s),
+      style: {
+        flex: "1 1 auto",
+        minWidth: 84,
+        padding: "9px 6px",
+        borderRadius: 9,
+        border: `1px solid ${active ? accent : line}`,
+        background: active ? accent : surface,
+        color: active ? "#fff" : slate,
+        fontSize: 13,
+        fontWeight: 600,
+        cursor: "pointer",
+        fontVariantNumeric: "tabular-nums",
+        transition: "all 0.12s"
+      }
+    }, cad(s));
+  })))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: surface,
+      border: `1px solid ${line}`,
+      borderRadius: 16,
+      overflow: "hidden",
+      boxShadow: "0 1px 3px rgba(30,36,48,0.05)"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "18px 16px 6px"
+    }
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: {
+      fontSize: 16,
+      fontWeight: 700,
+      margin: 0
+    }
+  }, "Calculation Detail")), /*#__PURE__*/React.createElement(Row, {
+    label: "Sale price",
+    value: cad(r.netEquity + r.totalDebt),
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Existing mortgage",
+    value: `− ${cad(mortgage || 0)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K loan usage",
+    value: `− ${cad(K_LOAN)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J loan usage",
+    value: `− ${cad(J_LOAN)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Total debt to repay",
+    value: cad(r.totalDebt),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Net equity",
+    value: cad(r.netEquity),
+    strong: true,
+    section: true,
+    tone: "positive"
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K deposit returned",
+    value: cad(K_DOWN),
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J deposit returned",
+    value: cad(J_DOWN),
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Total deposits returned",
+    value: `− ${cad(TOTAL_DOWN)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Remaining equity after deposits",
+    value: cad(r.remainingEquity),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K 60% share",
+    value: cad(K_SPLIT * r.remainingEquity),
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J 40% share",
+    value: cad(J_SPLIT * r.remainingEquity),
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K gross before loan adjustment",
+    value: cad(r.kGross),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J gross before loan adjustment",
+    value: cad(r.jGross)
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K loan usage deduction",
+    value: `− ${cad(K_LOAN)}`,
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J loan usage deduction",
+    value: `− ${cad(J_LOAN)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K after loan",
+    value: cad(r.kAfterLoan),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J after loan",
+    value: cad(r.jAfterLoan),
+    strong: true,
+    tone: jNegative ? "warn" : undefined
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "J shortfall added to K",
+    value: r.jShortfall > 0 ? `+ ${cad(r.jShortfall)}` : cad(0),
+    tone: r.jShortfall > 0 ? "warn" : undefined,
+    section: true,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "K settlement before discounts",
+    value: cad(r.kSettlement),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: `Commission discount (${commissionPct || 0}%)`,
+    value: `− ${cad(r.commissionDiscount)}`,
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Closing cost discount (50%)",
+    value: `− ${cad(r.closingDiscount)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Final K payout",
+    value: cad(r.finalKPayout),
+    strong: true,
+    section: true,
+    tone: "positive"
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Surplus after paying K",
+    value: cad(r.surplus),
+    strong: true,
+    tone: surplusNeg ? "warn" : "positive"
+  }))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: surface,
+      border: `1px solid ${line}`,
+      borderRadius: 16,
+      padding: 22,
+      marginTop: 24,
+      boxShadow: "0 1px 3px rgba(30,36,48,0.05)"
+    }
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: {
+      fontSize: 16,
+      fontWeight: 700,
+      margin: "0 0 4px"
+    }
+  }, "J’s New Mortgage & Carrying Cost"), /*#__PURE__*/React.createElement("p", {
+    style: {
+      fontSize: 13,
+      color: slate,
+      margin: "0 0 20px",
+      maxWidth: 640
+    }
+  }, "The net amount J needs to finance is J’s new-property price less their down payment, plus CMHC mortgage default insurance when the down payment is under 20%. Rate and amortization set the monthly payment; rental income and maintenance give the net monthly carrying cost."), /*#__PURE__*/React.createElement("div", {
+    className: "grid-summary",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(5, 1fr)",
+      gap: 14,
+      marginBottom: 24
+    }
+  }, /*#__PURE__*/React.createElement(Card, {
+    label: "Deposit Amount",
+    value: cad(effectiveJDown)
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "CMHC Premium",
+    value: jCmhcRate > 0 ? cad(jCmhcPremium) : cad(0),
+    tone: jCmhcRate > 0 ? "warn" : "positive"
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Total Financed",
+    value: cad(jMortgageAmount)
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Monthly Payment",
+    value: cad(jMonthlyPayment)
+  }), /*#__PURE__*/React.createElement(Card, {
+    label: "Net Carrying Cost",
+    value: cad(jNetCarrying),
+    tone: jNetCarrying <= 0 ? "positive" : "neutral"
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "grid-inputs",
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(3, 1fr)",
+      gap: 18
+    }
+  }, /*#__PURE__*/React.createElement(Field, {
+    label: "J New-Property Price",
+    prefix: "$",
+    value: jPropEdited ? jPropertyPrice : effectiveJProp,
+    onChange: handleJPropChange,
+    step: 1000,
+    baseLabel: `Defaults to sale price: ${cad(salePrice)}`
+  }), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(Field, {
+    label: "Deposit %",
+    suffix: "%",
+    value: jDownEdited ? jDownPct : Number(jMinPct.toFixed(2)),
+    onChange: handleJDownPctChange,
+    step: 0.5,
+    baseLabel: `Minimum: ${jMinPct.toFixed(2)}% = ${cad(jMinDown)}`
+  }), effectiveJDownPct < jMinPct - 0.001 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      fontSize: 12,
+      color: warn,
+      fontWeight: 600
+    }
+  }, "Below the ", jMinPct.toFixed(2), "% minimum required for this price.")), /*#__PURE__*/React.createElement(Field, {
+    label: "Mortgage Rate",
+    suffix: "%",
+    value: rate,
+    onChange: setRate,
+    step: 0.05,
+    baseLabel: `Base case: ${MORT_BASE.rate}% · semi-annual compounding`
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      flexDirection: "column",
+      gap: 6
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    style: {
+      fontSize: 12,
+      letterSpacing: "0.04em",
+      textTransform: "uppercase",
+      color: slate,
+      fontWeight: 600
+    }
+  }, "Amortization"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      height: 48
+    }
+  }, [25, 30].map(yr => {
+    const active = amortization === yr;
+    return /*#__PURE__*/React.createElement("button", {
+      key: yr,
+      onClick: () => setAmortization(yr),
+      style: {
+        flex: 1,
+        borderRadius: 10,
+        border: `1px solid ${active ? accent : line}`,
+        background: active ? accent : surface,
+        color: active ? "#fff" : slate,
+        fontSize: 15,
+        fontWeight: 600,
+        cursor: "pointer",
+        transition: "all 0.12s"
+      }
+    }, yr, " yrs");
+  })), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: mute
+    }
+  }, "Base case: 25 years")), /*#__PURE__*/React.createElement(Field, {
+    label: "Rental Income (Monthly)",
+    prefix: "$",
+    value: rentalIncome,
+    onChange: setRentalIncome,
+    step: 50,
+    baseLabel: "Offsets the payment"
+  }), /*#__PURE__*/React.createElement(Field, {
+    label: "Maintenance Costs (Monthly)",
+    prefix: "$",
+    value: maintenance,
+    onChange: setMaintenance,
+    step: 50,
+    baseLabel: "Added to carrying cost"
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 22,
+      border: `1px solid ${line}`,
+      borderRadius: 12,
+      overflow: "hidden"
+    }
+  }, /*#__PURE__*/React.createElement(Row, {
+    label: "Property price",
+    value: cad(effectiveJProp || 0)
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: `Less deposit (${(effectiveJDownPct || 0).toFixed(2)}%)`,
+    value: `− ${cad(effectiveJDown || 0)}`,
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Mortgage before insurance",
+    value: cad(jBaseMortgage),
+    strong: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: `Loan-to-value ratio`,
+    value: `${(jLtv * 100).toFixed(1)}%`,
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: jCmhcRate > 0 ? `CMHC premium (${(jCmhcRate * 100).toFixed(2)}%)` : "CMHC premium (not required, 20%+ down)",
+    value: jCmhcRate > 0 ? `+ ${cad(jCmhcPremium)}` : cad(0),
+    indent: true,
+    tone: jCmhcRate > 0 ? "warn" : "positive"
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Total financed",
+    value: cad(jMortgageAmount),
+    strong: true,
+    section: true
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 16,
+      border: `1px solid ${line}`,
+      borderRadius: 12,
+      overflow: "hidden"
+    }
+  }, /*#__PURE__*/React.createElement(Row, {
+    label: "Monthly mortgage payment",
+    value: cad(jMonthlyPayment)
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Less rental income",
+    value: `− ${cad(rentalIncome || 0)}`,
+    indent: true,
+    section: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Plus monthly maintenance",
+    value: `+ ${cad(maintenance || 0)}`,
+    indent: true
+  }), /*#__PURE__*/React.createElement(Row, {
+    label: "Net monthly carrying cost",
+    value: cad(jNetCarrying),
+    strong: true,
+    section: true,
+    tone: jNetCarrying <= 0 ? "positive" : undefined
+  }))), /*#__PURE__*/React.createElement("p", {
+    style: {
+      fontSize: 12,
+      color: mute,
+      marginTop: 24,
+      textAlign: "center",
+      fontStyle: "italic"
+    }
+  }, "For planning purposes only; not legal, tax, or mortgage advice.")));
+}
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(SettlementCalculator));
+</script>
+</body>
+</html>
